@@ -35,6 +35,49 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
             _ => Err(R::err(WRONG)),
         };
     }
+    if name == "BITPOS" {
+        let bit = num(&a[1])?;
+        if bit != 0 && bit != 1 {
+            return Err(R::err("ERR The bit argument must be 1 or 0."));
+        }
+        let start = a.get(2).map(|x| num(x)).transpose()?;
+        let bits_mode = match a.get(4).map(|x| x.to_ascii_uppercase()).as_deref() {
+            None | Some(b"BYTE") => false,
+            Some(b"BIT") => true,
+            _ => return Err(R::err(SYNTAX)),
+        };
+        let end = a.get(3).map(|x| num(x)).transpose()?;
+        // Read through the borrowed view: BITPOS never writes, so cloning the
+        // whole value here only costs an allocation and a copy.
+        let b = match s.view(k) {
+            None => return Ok(R::Int(if bit == 0 { 0 } else { -1 })),
+            Some(Entry {
+                data: Data::String(v),
+                ..
+            }) => v.as_slice(),
+            Some(_) => return Err(R::err(WRONG)),
+        };
+        // Like Redis: start and end are inclusive, counted in bits in BIT mode.
+        let len = b.len() as i64 * if bits_mode { 8 } else { 1 };
+        let index = |i: i64| if i < 0 { (len + i).max(0) } else { i };
+        let first = index(start.unwrap_or(0));
+        let last = index(end.unwrap_or(len - 1)).min(len - 1);
+        if first > last {
+            return Ok(R::Int(-1));
+        }
+        let (first, last) = if bits_mode {
+            (first, last)
+        } else {
+            (first * 8, last * 8 + 7)
+        };
+        let found = bitpos_scan(b, first, last, bit as u8);
+        return Ok(R::Int(match found {
+            Some(i) => i,
+            // Without an end, the string counts as padded with 0 bits on the right.
+            None if bit == 0 && end.is_none() => last + 1,
+            None => -1,
+        }));
+    }
     let tb = s.time_bounds();
     let (now, latest) = tb.map_or((t, t), |b| (b.earliest_ms, b.latest_ms));
     let bounded = tb.is_some();
@@ -242,66 +285,6 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
         }
         s.put(dest, Some(Entry::new(Data::String(out))));
         return Ok(R::number(max));
-    }
-    if name == "BITPOS" {
-        let bit = num(&a[1])?;
-        if bit != 0 && bit != 1 {
-            return Err(R::err("ERR The bit argument must be 1 or 0."));
-        }
-        let b = value_string(old)?;
-        if !exists {
-            return Ok(R::Int(if bit == 0 { 0 } else { -1 }));
-        }
-        let bits_mode = if a.len() == 5 {
-            match a[4].to_ascii_uppercase().as_slice() {
-                b"BIT" => true,
-                b"BYTE" => false,
-                _ => return Err(syntax()),
-            }
-        } else {
-            false
-        };
-        let total_bits = b.len() * 8;
-        let mut explicit_end = false;
-        let (start, end) = if a.len() >= 3 {
-            let unit = if bits_mode { 1usize } else { 8usize };
-            let len = b.len() * unit;
-            let st = num(&a[2])?;
-            let st = if st < 0 { st + len as i64 } else { st };
-            let st = st.clamp(0, len as i64) as usize;
-            let en = if a.len() >= 4 {
-                explicit_end = true;
-                let e = num(&a[3])?;
-                let e = if e < 0 { e + len as i64 } else { e };
-                e.clamp(0, len as i64) as usize
-            } else {
-                len
-            };
-            (
-                st.saturating_mul(unit),
-                en.saturating_mul(unit).min(total_bits),
-            )
-        } else {
-            (0, total_bits)
-        };
-        if start >= total_bits || end <= start {
-            return Ok(R::Int(if bit == 0 && !explicit_end {
-                total_bits as i64
-            } else {
-                -1
-            }));
-        }
-        for i in start..end {
-            let set = b[i / 8] & (128 >> (i % 8)) != 0;
-            if set == (bit == 1) {
-                return Ok(R::Int(i as i64));
-            }
-        }
-        return Ok(R::Int(if bit == 0 && !explicit_end {
-            total_bits as i64
-        } else {
-            -1
-        }));
     }
     if name == "BITFIELD" || name == "BITFIELD_RO" {
         return bitfield(name == "BITFIELD_RO", a, s);
@@ -594,4 +577,69 @@ fn normalize(raw: i128, min: i128, max: i128, overflow: i8) -> Option<i128> {
     } else {
         Some(raw)
     }
+}
+
+/// First bit equal to `bit` inside one byte, limited to bits `lo..=hi`
+/// (MSB first, 0 is the most significant bit).
+fn bitpos_byte(byte: u8, base: i64, lo: u8, hi: u8, bit: u8) -> Option<i64> {
+    let mask = (0xFFu8 >> lo) & (0xFFu8 << (7 - hi));
+    let target = if bit == 1 { byte & mask } else { !byte & mask };
+    (target != 0).then(|| base + target.leading_zeros() as i64)
+}
+
+/// First bit equal to `bit` in the inclusive bit range `first..=last`, in
+/// MSB-first order. Both bounds are already clamped to the string. The head and
+/// tail bytes are masked, whole 64-bit words that hold only the opposite bit are
+/// skipped, and `leading_zeros` on the first candidate word (or its complement)
+/// gives the exact offset inside it.
+fn bitpos_scan(b: &[u8], first: i64, last: i64, bit: u8) -> Option<i64> {
+    let skip = if bit == 1 { 0u64 } else { u64::MAX };
+    let first_byte = (first >> 3) as usize;
+    let last_byte = (last >> 3) as usize;
+    if first_byte == last_byte {
+        return bitpos_byte(
+            b[first_byte],
+            (first_byte as i64) << 3,
+            (first & 7) as u8,
+            (last & 7) as u8,
+            bit,
+        );
+    }
+    if let Some(pos) = bitpos_byte(
+        b[first_byte],
+        (first_byte as i64) << 3,
+        (first & 7) as u8,
+        7,
+        bit,
+    ) {
+        return Some(pos);
+    }
+    let mut i = first_byte + 1;
+    while i + 8 <= last_byte {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&b[i..i + 8]);
+        let word = u64::from_be_bytes(word);
+        if word != skip {
+            let offset = if bit == 1 {
+                word.leading_zeros()
+            } else {
+                (!word).leading_zeros()
+            };
+            return Some(((i as i64) << 3) + offset as i64);
+        }
+        i += 8;
+    }
+    while i < last_byte {
+        if let Some(pos) = bitpos_byte(b[i], (i as i64) << 3, 0, 7, bit) {
+            return Some(pos);
+        }
+        i += 1;
+    }
+    bitpos_byte(
+        b[last_byte],
+        (last_byte as i64) << 3,
+        0,
+        (last & 7) as u8,
+        bit,
+    )
 }
