@@ -21,13 +21,21 @@ fn save(s: &mut (impl Dataset + ?Sized), k: &[u8], m: Z, deadline: Option<i64>) 
         s.put(k, Some(Entry::with_deadline(Data::Zset(m), deadline)))
     }
 }
+fn view_z<'a>(s: &'a (impl Dataset + ?Sized), k: &[u8], empty: &'a Z) -> Result<&'a Z, R> {
+    match s.view(k).map(|e| &e.data) {
+        None => Ok(empty),
+        Some(Data::Zset(m)) => Ok(m),
+        _ => Err(R::err(WRONG)),
+    }
+}
+fn cmp_z(a: &[u8], x: f64, b: &[u8], y: f64) -> std::cmp::Ordering {
+    x.partial_cmp(&y)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| a.cmp(b))
+}
 fn sorted(m: &Z, rev: bool) -> Vec<(Vec<u8>, f64)> {
     let mut list: Vec<_> = m.iter().map(|(k, v)| (k.clone(), *v)).collect();
-    list.sort_by(|(a, x), (b, y)| {
-        x.partial_cmp(y)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.cmp(b))
-    });
+    list.sort_by(|(a, x), (b, y)| cmp_z(a, *x, b, *y));
     if rev {
         list.reverse();
     }
@@ -71,6 +79,33 @@ fn lex_bound(b: &[u8]) -> Result<Lex, R> {
         Some(b'[') => Ok(Lex::Incl(b[1..].to_vec())),
         Some(b'(') => Ok(Lex::Excl(b[1..].to_vec())),
         _ => Err(bad()),
+    }
+}
+type LexRange<'a> = (std::ops::Bound<&'a [u8]>, std::ops::Bound<&'a [u8]>);
+fn lex_range<'a>(min: &'a Lex, max: &'a Lex) -> Option<LexRange<'a>> {
+    use std::ops::Bound;
+    let lo = match min {
+        Lex::NegInf => Bound::Unbounded,
+        Lex::PosInf => return None,
+        Lex::Incl(x) => Bound::Included(x.as_slice()),
+        Lex::Excl(x) => Bound::Excluded(x.as_slice()),
+    };
+    let hi = match max {
+        Lex::NegInf => return None,
+        Lex::PosInf => Bound::Unbounded,
+        Lex::Incl(x) => Bound::Included(x.as_slice()),
+        Lex::Excl(x) => Bound::Excluded(x.as_slice()),
+    };
+    match (lo, hi) {
+        (Bound::Included(a), Bound::Included(b)) if a > b => None,
+        (Bound::Included(a), Bound::Excluded(b))
+        | (Bound::Excluded(a), Bound::Included(b))
+        | (Bound::Excluded(a), Bound::Excluded(b))
+            if a >= b =>
+        {
+            None
+        }
+        _ => Some((lo, hi)),
     }
 }
 fn lex_ok_min(member: &[u8], bound: &Lex) -> bool {
@@ -123,16 +158,20 @@ fn select_range(
         RangeMode::Index => {
             let i = num(start)?;
             let j = num(stop)?;
-            let list = sorted(m, rev);
+            let mut list = sorted(m, rev);
             let range = span(list.len(), i, j);
-            Ok(list[range].to_vec())
+            Ok(list.drain(range).collect())
         }
         RangeMode::Score => {
             let (min_b, max_b) = if rev { (stop, start) } else { (start, stop) };
             let min = score_bound(min_b)?;
             let max = score_bound(max_b)?;
-            let mut list = sorted(m, false);
-            list.retain(|(_, score)| score_ok_min(*score, min) && score_ok_max(*score, max));
+            let mut list: Vec<(Vec<u8>, f64)> = m
+                .iter()
+                .filter(|(_, score)| score_ok_min(**score, min) && score_ok_max(**score, max))
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            list.sort_by(|(a, x), (b, y)| cmp_z(a, *x, b, *y));
             if rev {
                 list.reverse();
             }
@@ -142,12 +181,29 @@ fn select_range(
             let (min_b, max_b) = if rev { (stop, start) } else { (start, stop) };
             let min = lex_bound(min_b)?;
             let max = lex_bound(max_b)?;
-            let mut list = sorted(m, false);
-            list.retain(|(member, _)| lex_ok_min(member, &min) && lex_ok_max(member, &max));
-            if rev {
-                list.reverse();
-            }
-            Ok(apply_limit(list, limit))
+            let Some(range) = lex_range(&min, &max) else {
+                return Ok(vec![]);
+            };
+            let (offset, take) = match limit {
+                None => (0usize, usize::MAX),
+                Some((off, _)) if off < 0 => return Ok(vec![]),
+                Some((off, cnt)) if cnt < 0 => (off as usize, usize::MAX),
+                Some((off, cnt)) => (off as usize, cnt as usize),
+            };
+            let iter = m.range::<[u8], _>(range);
+            let list = if rev {
+                iter.rev()
+                    .skip(offset)
+                    .take(take)
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect()
+            } else {
+                iter.skip(offset)
+                    .take(take)
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect()
+            };
+            Ok(list)
         }
     }
 }
@@ -283,7 +339,8 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
         "ZCOUNT" => {
             let min = score_bound(&a[1])?;
             let max = score_bound(&a[2])?;
-            let (m, _, _) = load(s, &a[0])?;
+            let empty = Z::new();
+            let m = view_z(s, &a[0], &empty)?;
             Ok(R::number(
                 m.values()
                     .filter(|x| score_ok_min(**x, min) && score_ok_max(**x, max))
@@ -293,12 +350,10 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
         "ZLEXCOUNT" => {
             let min = lex_bound(&a[1])?;
             let max = lex_bound(&a[2])?;
-            let (m, _, _) = load(s, &a[0])?;
-            Ok(R::number(
-                m.keys()
-                    .filter(|k| lex_ok_min(k, &min) && lex_ok_max(k, &max))
-                    .count(),
-            ))
+            let empty = Z::new();
+            let m = view_z(s, &a[0], &empty)?;
+            let count = lex_range(&min, &max).map_or(0, |r| m.range::<[u8], _>(r).count());
+            Ok(R::number(count))
         }
         "ZRANK" | "ZREVRANK" => {
             let mut withscore = false;
@@ -308,14 +363,22 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
                 }
                 withscore = true;
             }
-            let (m, _, _) = load(s, &a[0])?;
-            let rev = name == "ZREVRANK";
-            let list = sorted(&m, rev);
-            let Some(pos) = list.iter().position(|(k, _)| k == &a[1]) else {
+            let empty = Z::new();
+            let m = view_z(s, &a[0], &empty)?;
+            let Some(&target_score) = m.get(&a[1]) else {
                 return Ok(R::Null);
             };
+            let target_order = if name == "ZREVRANK" {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            };
+            let pos = m
+                .iter()
+                .filter(|(k, v)| cmp_z(k, **v, &a[1], target_score) == target_order)
+                .count();
             if withscore {
-                Ok(R::Array(vec![R::Int(pos as i64), R::Double(list[pos].1)]))
+                Ok(R::Array(vec![R::Int(pos as i64), R::Double(target_score)]))
             } else {
                 Ok(R::Int(pos as i64))
             }
@@ -479,8 +542,9 @@ fn range_cmd(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R,
     {
         // legacy commands already fixed the mode above
     }
-    let (m, _, _) = load(s, key)?;
-    let list = select_range(&m, start, stop, &mode, rev, limit)?;
+    let empty = Z::new();
+    let m = view_z(s, key, &empty)?;
+    let list = select_range(m, start, stop, &mode, rev, limit)?;
     Ok(range_reply(list, withscores))
 }
 fn zrange_store(a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R, R> {
@@ -521,8 +585,11 @@ fn zrange_store(a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R, R> {
             "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX",
         ));
     }
-    let (m, _, _) = load(s, key)?;
-    let list = select_range(&m, start, stop, &mode, rev, limit)?;
+    let empty = Z::new();
+    let list = {
+        let m = view_z(s, key, &empty)?;
+        select_range(m, start, stop, &mode, rev, limit)?
+    };
     let result: Z = list.into_iter().collect();
     let len = result.len();
     save(s, dest, result, None);
@@ -545,11 +612,7 @@ mod extra;
 use extra::*;
 fn read(name: &str, a: &Args, s: &(impl Dataset + ?Sized)) -> Result<R, R> {
     let empty = Z::new();
-    let m = match s.view(&a[0]).map(|e| &e.data) {
-        None => &empty,
-        Some(Data::Zset(m)) => m,
-        _ => return Err(R::err(WRONG)),
-    };
+    let m = view_z(s, &a[0], &empty)?;
     match name {
         "ZCARD" => Ok(R::number(m.len())),
         "ZSCORE" => Ok(m.get(&a[1]).copied().map_or(R::Null, R::Double)),
