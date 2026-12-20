@@ -179,15 +179,14 @@ pub(super) fn zintercard(a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R,
     Ok(R::number(count))
 }
 pub(super) fn zrandmember(a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Result<R, R> {
-    let (m, _, _) = load(s, &a[0])?;
+    let empty = Z::new();
+    let m = view_z(s, &a[0], &empty)?;
     if a.len() == 1 {
         if m.is_empty() {
             return Ok(R::Null);
         }
-        let list: Vec<_> = m.keys().collect();
-        return Ok(R::Bulk(
-            list[(t.unsigned_abs() as usize) % list.len()].clone(),
-        ));
+        let idx = (t.unsigned_abs() as usize) % m.len();
+        return Ok(R::Bulk(m.keys().nth(idx).unwrap().clone()));
     }
     let count = num(&a[1])?;
     let withscores = if a.len() == 3 {
@@ -205,22 +204,26 @@ pub(super) fn zrandmember(a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> 
             R::Array(vec![])
         });
     }
-    let items: Vec<_> = m.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    let items: Vec<(&Vec<u8>, f64)> = m.iter().map(|(k, v)| (k, *v)).collect();
     let len = items.len();
     let start = (t.unsigned_abs() as usize) % len;
     let mut picked = vec![];
     if count > 0 {
         let take = (count as usize).min(len);
+        picked.reserve(take);
         for i in 0..take {
-            picked.push(items[(start + i) % len].clone());
+            let (k, v) = items[(start + i) % len];
+            picked.push((k.clone(), v));
         }
     } else {
         let total = usize::try_from(count.unsigned_abs()).map_err(|_| R::err(INT))?;
         if total > 16 << 20 {
             return Err(R::err("ERR count is out of range"));
         }
+        picked.reserve(total);
         for i in 0..total {
-            picked.push(items[(start + i) % len].clone());
+            let (k, v) = items[(start + i) % len];
+            picked.push((k.clone(), v));
         }
     }
     if withscores {
@@ -241,15 +244,17 @@ pub(super) fn zscan(a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R, R> {
     let refs: Vec<&[u8]> = a.iter().map(Vec::as_slice).collect();
     let opts = scan_options(&refs, 2, false, false)?;
     let (pattern, count) = (opts.pattern, opts.count);
-    let (m, _, _) = load(s, &a[0])?;
-    let items: Vec<(Vec<u8>, f64)> = m
-        .into_iter()
+    let empty = Z::new();
+    let m = view_z(s, &a[0], &empty)?;
+    let items: Vec<(&Vec<u8>, f64)> = m
+        .iter()
         .filter(|(k, _)| pattern.as_ref().is_none_or(|p| glob(p, k)))
+        .map(|(k, v)| (k, *v))
         .collect();
     let (next, page) = scan_page(items, cursor, count);
     let mut out = vec![];
     for (k, v) in page {
-        out.push(R::Bulk(k));
+        out.push(R::Bulk(k.clone()));
         out.push(R::Double(v));
     }
     Ok(R::Array(vec![R::Bulk(next), R::Array(out)]))
