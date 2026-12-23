@@ -1,4 +1,7 @@
-use super::Client;
+use super::{
+    Client,
+    accept::{LiveGuard, PendingClient, Spawner, ThreadSpawner},
+};
 use rr_kernel::{Reply, SocketIo, socket_io};
 use rr_resp::Protocol;
 use rustls::{
@@ -13,8 +16,10 @@ use std::{
     io::{self, BufRead, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     path::Path,
-    sync::Arc,
-    thread,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 fn invalid(msg: &str) -> io::Error {
@@ -54,7 +59,7 @@ fn b64_decode(input: &[u8]) -> io::Result<Vec<u8>> {
     }
     Ok(out)
 }
-fn pem_blocks(data: &[u8], wanted: &[&str]) -> io::Result<Vec<Vec<u8>>> {
+pub(crate) fn pem_blocks(data: &[u8], wanted: &[&str]) -> io::Result<Vec<Vec<u8>>> {
     let text = String::from_utf8_lossy(data);
     let mut out = Vec::new();
     let mut current: Option<String> = None;
@@ -243,6 +248,37 @@ fn serve_tls(
     let _ = client;
     Ok(())
 }
+pub(crate) fn accept_tls_loop<C: Client + Send + 'static>(
+    incoming: impl Iterator<Item = io::Result<TcpStream>>,
+    config: Arc<ServerConfig>,
+    max_clients: Arc<AtomicUsize>,
+    live: Arc<AtomicUsize>,
+    factory: impl Fn(u64) -> C,
+    spawner: &mut impl Spawner,
+) -> io::Result<()> {
+    for (id, entry) in incoming.enumerate() {
+        let socket = entry?;
+        if live.load(Ordering::Acquire) >= max_clients.load(Ordering::Acquire) {
+            continue;
+        }
+        live.fetch_add(1, Ordering::Release);
+        let guard = LiveGuard(live.clone());
+        let c = factory(id as u64 + 1);
+        let cfg = config.clone();
+        let pending = PendingClient::new(socket, guard, None);
+        if spawner
+            .spawn(format!("tls-client-{id}"), move || {
+                if let Some((socket, _guard)) = pending.activate() {
+                    let _ = serve_tls(socket, c, cfg);
+                }
+            })
+            .is_err()
+        {
+            continue;
+        }
+    }
+    Ok(())
+}
 pub fn listen_tls<C: Client + Send + 'static>(
     listener: TcpListener,
     config: Arc<ServerConfig>,
@@ -251,37 +287,25 @@ pub fn listen_tls<C: Client + Send + 'static>(
     listen_tls_with_limit(
         listener,
         config,
-        Arc::new(std::sync::atomic::AtomicUsize::new(
-            super::DEFAULT_MAX_CLIENTS,
-        )),
+        Arc::new(AtomicUsize::new(super::DEFAULT_MAX_CLIENTS)),
         factory,
     )
 }
 pub fn listen_tls_with_limit<C: Client + Send + 'static>(
     listener: TcpListener,
     config: Arc<ServerConfig>,
-    max_clients: Arc<std::sync::atomic::AtomicUsize>,
+    max_clients: Arc<AtomicUsize>,
     factory: impl Fn(u64) -> C,
 ) -> io::Result<()> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     let live = Arc::new(AtomicUsize::new(0));
-    for (id, entry) in listener.incoming().enumerate() {
-        let socket = entry?;
-        if live.load(Ordering::Acquire) >= max_clients.load(Ordering::Acquire) {
-            continue;
-        }
-        live.fetch_add(1, Ordering::Release);
-        let guard = super::LiveGuard(live.clone());
-        let c = factory(id as u64 + 1);
-        let cfg = config.clone();
-        thread::Builder::new()
-            .name(format!("tls-client-{id}"))
-            .spawn(move || {
-                let _guard = guard;
-                let _ = serve_tls(socket, c, cfg);
-            })?;
-    }
-    Ok(())
+    accept_tls_loop(
+        listener.incoming(),
+        config,
+        max_clients,
+        live,
+        factory,
+        &mut ThreadSpawner,
+    )
 }
 
 #[cfg(test)]
@@ -289,6 +313,7 @@ mod tests {
     use super::*;
     use rr_kernel::Args;
     use rustls::{ClientConfig, ClientConnection, RootCertStore};
+    use std::thread;
 
     /// Self-signed fixture for `localhost`, used only by this test.
     const CERT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/test-only-cert.pem");

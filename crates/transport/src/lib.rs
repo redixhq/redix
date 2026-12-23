@@ -1,6 +1,8 @@
 use rr_kernel::{Args, Reply, SocketIo, socket_io};
 use rr_resp::{Protocol, SmallFrame, write};
+mod accept;
 mod tls;
+use accept::{LiveGuard, PendingClient, SPAWN_ERR_REPLY, Spawner, ThreadSpawner};
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
@@ -8,7 +10,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
-    thread,
 };
 pub use tls::{listen_tls, listen_tls_with_limit, server_config};
 
@@ -661,11 +662,36 @@ fn serve(socket: TcpStream, mut client: impl Client) -> io::Result<()> {
     drop(outbound);
     result
 }
-struct LiveGuard(Arc<AtomicUsize>);
-impl Drop for LiveGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+pub(crate) fn accept_loop<C: Client + Send + 'static>(
+    incoming: impl Iterator<Item = io::Result<TcpStream>>,
+    max_clients: Arc<AtomicUsize>,
+    live: Arc<AtomicUsize>,
+    factory: impl Fn(u64) -> C,
+    spawner: &mut impl Spawner,
+) -> io::Result<()> {
+    for (id, entry) in incoming.enumerate() {
+        let mut socket = entry?;
+        let current = live.load(Ordering::Acquire);
+        if current >= max_clients.load(Ordering::Acquire) {
+            let _ = socket.write_all(b"-ERR max number of clients reached\r\n");
+            continue;
+        }
+        live.fetch_add(1, Ordering::Release);
+        let guard = LiveGuard(live.clone());
+        let c = factory(id as u64 + 1);
+        let pending = PendingClient::new(socket, guard, Some(SPAWN_ERR_REPLY));
+        if spawner
+            .spawn(format!("client-{id}"), move || {
+                if let Some((socket, _guard)) = pending.activate() {
+                    let _ = serve(socket, c);
+                }
+            })
+            .is_err()
+        {
+            continue;
+        }
     }
+    Ok(())
 }
 pub fn listen<C: Client + Send + 'static>(
     listener: TcpListener,
@@ -683,24 +709,13 @@ pub fn listen_with_limit<C: Client + Send + 'static>(
     factory: impl Fn(u64) -> C,
 ) -> io::Result<()> {
     let live = Arc::new(AtomicUsize::new(0));
-    for (id, entry) in listener.incoming().enumerate() {
-        let mut socket = entry?;
-        let current = live.load(Ordering::Acquire);
-        if current >= max_clients.load(Ordering::Acquire) {
-            let _ = socket.write_all(b"-ERR max number of clients reached\r\n");
-            continue;
-        }
-        live.fetch_add(1, Ordering::Release);
-        let guard = LiveGuard(live.clone());
-        let c = factory(id as u64 + 1);
-        thread::Builder::new()
-            .name(format!("client-{id}"))
-            .spawn(move || {
-                let _guard = guard;
-                let _ = serve(socket, c);
-            })?;
-    }
-    Ok(())
+    accept_loop(
+        listener.incoming(),
+        max_clients,
+        live,
+        factory,
+        &mut ThreadSpawner,
+    )
 }
 
 #[cfg(test)]
