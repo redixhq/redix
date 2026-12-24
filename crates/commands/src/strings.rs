@@ -324,7 +324,11 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
                 *slot = v;
             }
         }
-        s.put(dest, Some(Entry::new(Data::String(out.into()))));
+        // An empty result deletes the destination, as in Redis.
+        s.put(
+            dest,
+            (max > 0).then(|| Entry::new(Data::String(out.into()))),
+        );
         return Ok(R::number(max));
     }
     if name == "BITFIELD" || name == "BITFIELD_RO" {
