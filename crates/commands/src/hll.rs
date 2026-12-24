@@ -79,12 +79,13 @@ fn estimate(regs: &[u8]) -> u64 {
 pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) -> Result<R, R> {
     match name {
         "PFADD" => {
-            let (mut regs, d, _) = load(s, &a[0])?;
-            let mut changed = false;
+            let (mut regs, d, existed) = load(s, &a[0])?;
+            // Creating the key counts as a change, with or without elements.
+            let mut changed = !existed;
             for e in &a[1..] {
                 changed |= add(&mut regs, e);
             }
-            if changed || a.len() == 1 {
+            if changed {
                 save(s, &a[0], regs, d);
             }
             Ok(R::Int(changed as i64))
