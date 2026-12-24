@@ -298,7 +298,7 @@ impl Op {
             "GETSET" | "SETNX" | "INCRBY" | "DECRBY" | "INCRBYFLOAT" | "APPEND" | "RENAME"
             | "RENAMENX" | "HGET" | "HEXISTS" | "HSTRLEN" | "SISMEMBER" | "LINDEX" | "ZSCORE"
             | "RPOPLPUSH" | "MOVE" | "OBJECT" | "GETBIT" => n == 2,
-            "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" => (2..=3).contains(&n),
+            "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" => n >= 2,
             "GETRANGE" | "SUBSTR" | "SETEX" | "PSETEX" | "SETBIT" | "SETRANGE" | "HINCRBY"
             | "HINCRBYFLOAT" | "HSETNX" | "LRANGE" | "LTRIM" | "LSET" | "LREM" | "SMOVE"
             | "ZCOUNT" | "ZLEXCOUNT" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE"

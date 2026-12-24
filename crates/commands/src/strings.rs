@@ -133,17 +133,39 @@ pub fn run(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized), t: i64) -> Res
             return Ok(R::Int(1));
         }
         "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" => {
+            // Like Redis, flags combine (XX GT, XX LT) and are checked before the time.
+            let (mut nx, mut xx, mut gt, mut lt) = (false, false, false, false);
+            for flag in &a[2..] {
+                match flag.to_ascii_uppercase().as_slice() {
+                    b"NX" => nx = true,
+                    b"XX" => xx = true,
+                    b"GT" => gt = true,
+                    b"LT" => lt = true,
+                    _ => {
+                        return Err(R::err(&format!(
+                            "ERR Unsupported option {}",
+                            String::from_utf8_lossy(flag)
+                        )));
+                    }
+                }
+            }
+            if nx && (xx || gt || lt) {
+                return Err(R::err(
+                    "ERR NX and XX, GT or LT options at the same time are not compatible",
+                ));
+            }
+            if gt && lt {
+                return Err(R::err(
+                    "ERR GT and LT options at the same time are not compatible",
+                ));
+            }
             let raw_ttl = num(&a[1])?;
             let relative = !name.ends_with("AT");
             let d = deadline(name, raw_ttl, latest)?;
-            let condition = match a.get(2).map(|x| x.to_ascii_uppercase()).as_deref() {
-                None => true,
-                Some(b"NX") => ttl.is_none(),
-                Some(b"XX") => ttl.is_some(),
-                Some(b"GT") => ttl.is_some_and(|x| d > x),
-                Some(b"LT") => ttl.is_none_or(|x| d < x),
-                _ => return Err(syntax()),
-            };
+            let condition = (!nx || ttl.is_none())
+                && (!xx || ttl.is_some())
+                && (!gt || ttl.is_some_and(|x| d > x))
+                && (!lt || ttl.is_none_or(|x| d < x));
             if !condition || !exists {
                 return Ok(R::Int(0));
             }
