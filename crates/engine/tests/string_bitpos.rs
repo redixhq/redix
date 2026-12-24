@@ -46,8 +46,15 @@ fn bitpos_empty_ranges_return_minus_one() {
 
 #[test]
 fn bitpos_zero_without_end_runs_past_the_string() {
-    let r = replies("SET k ab ;; BITPOS k 0 1");
-    assert_eq!(r[1], Int(8));
+    // 0xff has no 0 bit, so only the implicit right padding can match.
+    let ones = (0..8)
+        .map(|i| format!("SETBIT k {i} 1"))
+        .collect::<Vec<_>>()
+        .join(" ;; ");
+    let r = replies(&format!(
+        "{ones} ;; BITPOS k 0 ;; BITPOS k 0 0 ;; BITPOS k 0 0 0 ;; BITPOS k 0 0 0 BIT"
+    ));
+    assert_eq!(r[8..], [Int(8), Int(8), Int(-1), Int(-1)]);
 }
 
 fn bytes_op(args: &[&[u8]]) -> Op {
