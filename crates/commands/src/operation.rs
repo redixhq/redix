@@ -353,7 +353,7 @@ impl Op {
             "GEORADIUSBYMEMBER" | "GEORADIUS_RO" | "GEORADIUSBYMEMBER_RO" => n >= 4,
             "PFADD" => n >= 1,
             "PFCOUNT" => n >= 1,
-            "PFMERGE" => n >= 2,
+            "PFMERGE" => n >= 1,
             "RESTORE" => n >= 3,
             "LINSERT" => n == 4,
             "LPOS" => n >= 2,
