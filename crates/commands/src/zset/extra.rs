@@ -64,27 +64,20 @@ pub(super) fn zset_ops(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) ->
         inputs.push(load_any_z(s, k)?);
     }
     let mut result: Z = BTreeMap::new();
-    let combine = |a: f64, b: f64, aggregate: &str| -> Result<f64, R> {
-        let v = match aggregate {
-            "MIN" => a.min(b),
-            "MAX" => a.max(b),
-            _ => a + b,
-        };
-        if v.is_nan() {
-            return Err(R::err("ERR resulting score is not a number (NaN)"));
-        }
-        Ok(v)
+    // Like Redis, a NaN sum (inf + -inf) or weighted first score (inf * 0) scores 0.
+    let zero_nan = |v: f64| if v.is_nan() { 0.0 } else { v };
+    let combine = |a: f64, b: f64, aggregate: &str| match aggregate {
+        "MIN" => a.min(b),
+        "MAX" => a.max(b),
+        _ => zero_nan(a + b),
     };
     match op {
         "UNION" => {
             for (idx, input) in inputs.iter().enumerate() {
                 for (member, score) in input {
-                    let weighted = score * weights[idx];
-                    if weighted.is_nan() {
-                        return Err(R::err("ERR resulting score is not a number (NaN)"));
-                    }
+                    let weighted = zero_nan(score * weights[idx]);
                     if let Some(old) = result.get(member).copied() {
-                        let v = combine(old, weighted, aggregate)?;
+                        let v = combine(old, weighted, aggregate);
                         result.insert(member.clone(), v);
                     } else {
                         result.insert(member.clone(), weighted);
@@ -95,19 +88,14 @@ pub(super) fn zset_ops(name: &str, a: &Args, s: &mut (impl Dataset + ?Sized)) ->
         "INTER" => {
             if let Some(first) = inputs.first() {
                 for (member, score) in first {
-                    let weighted = score * weights[0];
-                    if weighted.is_nan() {
-                        return Err(R::err("ERR resulting score is not a number (NaN)"));
-                    }
-                    let mut acc = weighted;
+                    let mut acc = zero_nan(score * weights[0]);
                     let mut ok = true;
                     for (idx, input) in inputs.iter().enumerate().skip(1) {
                         let Some(s2) = input.get(member) else {
                             ok = false;
                             break;
                         };
-                        let w2 = s2 * weights[idx];
-                        acc = combine(acc, w2, aggregate)?;
+                        acc = combine(acc, s2 * weights[idx], aggregate);
                     }
                     if ok {
                         result.insert(member.clone(), acc);
